@@ -350,6 +350,10 @@ class FetchEmails extends Command
     {
         try {
 
+            // IT 6286: let an alias router pick the mailbox before the Message-ID duplicate check.
+            // No listener, or no alias row for this host, returns $mailbox unchanged.
+            $mailbox = \Eventy::filter('fetch_emails.mailbox_for_message', $mailbox, $message);
+
             // From - $from is the plain text email.
             $from = $message->getReplyTo();
 
