@@ -16,13 +16,25 @@ use App\Thread;
  *
  * Order, first match wins:
  *   a. an existing thread (In-Reply-To / References): keep that conversation's mailbox;
- *   b. Delivered-To, X-Original-To, To, Cc: the first address equal to an alias row of this host;
+ *   b. the topmost Delivered-To, then To, Cc: the first address equal to an alias row of this host;
  *   c. no match: the host's own mailbox.
+ * Any other alias row named by the message is returned by takeExtras() for the extra-copy import.
  */
 class AliasRouter
 {
     /** Alias rows per host email, loaded once per process. */
     protected static $alias_cache = null;
+
+    /** Other alias rows named by the message just routed. */
+    protected static $extras = [];
+
+    public static function takeExtras()
+    {
+        $extras = self::$extras;
+        self::$extras = [];
+
+        return $extras;
+    }
 
     public static function flushCache()
     {
@@ -34,6 +46,7 @@ class AliasRouter
      */
     public static function filter($mailbox, $message)
     {
+        self::$extras = [];
         $aliases = self::aliasesForHost($mailbox);
         if (!$aliases) {
             return $mailbox;
@@ -47,7 +60,7 @@ class AliasRouter
             $header = '';
         }
 
-        $candidates = self::headerAddresses($header, ['Delivered-To', 'X-Original-To']);
+        $candidates = self::headerAddresses($header, ['Delivered-To'], true);
         foreach (['getTo', 'getCc'] as $getter) {
             try {
                 $attr = $message->$getter();
@@ -70,7 +83,28 @@ class AliasRouter
             }
         }
 
-        return self::resolve($mailbox, $aliases, $candidates, $thread_mailbox);
+        $chosen = self::resolve($mailbox, $aliases, $candidates, $thread_mailbox);
+        if (!$thread_mailbox) {
+            self::$extras = self::otherAliases($chosen, $aliases, $candidates);
+        }
+
+        return $chosen;
+    }
+
+    /**
+     * Alias rows named by the candidates other than the chosen mailbox, each once.
+     */
+    public static function otherAliases($chosen, array $aliases, array $candidates)
+    {
+        $out = [];
+        foreach ($candidates as $address) {
+            $address = strtolower(trim((string)$address));
+            if ($address !== '' && isset($aliases[$address]) && $aliases[$address] !== $chosen) {
+                $out[$address] = $aliases[$address];
+            }
+        }
+
+        return array_values($out);
     }
 
     /**
@@ -86,7 +120,7 @@ class AliasRouter
         if (!$aliases) {
             return $host;
         }
-        if ($thread_mailbox) {
+        if ($thread_mailbox && self::belongsToHost($host, $aliases, $thread_mailbox)) {
             return $thread_mailbox;
         }
         foreach ($candidates as $address) {
@@ -100,15 +134,42 @@ class AliasRouter
     }
 
     /**
-     * Addresses from every occurrence of the named headers, in the order they appear.
+     * A thread's mailbox counts only when it is the host or one of the host's alias rows.
      */
-    public static function headerAddresses($raw_header, array $names)
+    protected static function belongsToHost($host, array $aliases, $mailbox)
     {
+        $email = strtolower(trim((string)$mailbox->email));
+        if ($email === strtolower(trim((string)$host->email))) {
+            return true;
+        }
+        foreach ($aliases as $address => $row) {
+            if ($row === $mailbox || strtolower($address) === $email) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Addresses from the named headers, in the order they appear. With $first_only,
+     * only the first (topmost) occurrence of each name is read: the topmost line is
+     * the one our own server added, lines below it can come from the sender.
+     */
+    public static function headerAddresses($raw_header, array $names, $first_only = false)
+    {
+        $seen = [];
         $out = [];
         $raw_header = preg_replace('/\r?\n[ \t]+/', ' ', (string)$raw_header);
         foreach (preg_split('/\r?\n/', $raw_header) as $line) {
             foreach ($names as $name) {
                 if (stripos($line, $name.':') === 0) {
+                    if ($first_only) {
+                        if (isset($seen[strtolower($name)])) {
+                            continue;
+                        }
+                        $seen[strtolower($name)] = true;
+                    }
                     $value = substr($line, strlen($name) + 1);
                     if (preg_match_all('/[A-Z0-9._%+\-\']+@[A-Z0-9.\-]+\.[A-Z]{2,}/i', $value, $m)) {
                         foreach ($m[0] as $address) {

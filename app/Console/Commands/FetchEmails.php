@@ -346,13 +346,29 @@ class FetchEmails extends Command
         $client->disconnect();
     }
 
+    // IT 6286: returns [mailbox, other alias mailboxes to import a copy into].
+    public function routeMailbox($mailbox, $message, $extra)
+    {
+        if ($extra) {
+            return [$mailbox, []];
+        }
+        try {
+            $routed = \Eventy::filter('fetch_emails.mailbox_for_message', $mailbox, $message);
+
+            return [$routed, \App\Misc\AliasRouter::takeExtras()];
+        } catch (\Throwable $e) {
+            return [$mailbox, []];
+        }
+    }
+
     public function processMessage($message, $message_id, $mailbox, $mailboxes, $extra = false)
     {
         try {
 
             // IT 6286: let an alias router pick the mailbox before the Message-ID duplicate check.
             // No listener, or no alias row for this host, returns $mailbox unchanged.
-            $mailbox = \Eventy::filter('fetch_emails.mailbox_for_message', $mailbox, $message);
+            // Not for an extra copy: its mailbox was already chosen. Any error keeps the original mailbox.
+            [$mailbox, $alias_extras] = $this->routeMailbox($mailbox, $message, $extra);
 
             // From - $from is the plain text email.
             $from = $message->getReplyTo();
@@ -415,6 +431,17 @@ class FetchEmails extends Command
 
             if (!$extra) {
                 $duplicate_message_id = Thread::where('message_id', $message_id)->first();
+            }
+
+            // Other alias mailboxes named by a new message get their own copy.
+            if (!$extra && !$duplicate_message_id) {
+                foreach ($alias_extras as $alias_mailbox) {
+                    $this->extra_import[] = [
+                        'mailbox'    => $alias_mailbox,
+                        'message'    => $message,
+                        'message_id' => $message_id,
+                    ];
+                }
             }
 
             // Mailbox has been mentioned in Bcc or email originates from within FreeScout.
