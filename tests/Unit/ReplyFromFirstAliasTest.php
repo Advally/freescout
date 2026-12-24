@@ -3,6 +3,7 @@
 namespace Tests\Unit;
 
 use App\Conversation;
+use App\Http\Controllers\ConversationsController;
 use App\Mail\ReplyToCustomer;
 use App\Mailbox;
 use App\Thread;
@@ -47,7 +48,7 @@ class ReplyFromFirstAliasTest extends TestCase
     {
         $mail = new ReplyToCustomer(new Conversation(), collect([$reply]), [], $mailbox, 'Subject');
 
-        return $mail->resolveFromAlias($reply, $first_thread, false);
+        return $mail->resolveFromAlias($reply, $first_thread, null);
     }
 
     // The traced case: "Allow to reply from aliases" off, first email to a@example.com.
@@ -116,9 +117,9 @@ class ReplyFromFirstAliasTest extends TestCase
      * (first thread; "any earlier sent agent reply"), so no database is needed.
      * The SQL itself is not run; the where() calls are asserted instead.
      */
-    protected function conversation($first_thread, $has_earlier_reply)
+    protected function conversation($first_thread, $earlier_reply)
     {
-        $relation = new class($first_thread, $has_earlier_reply) {
+        $relation = new class($first_thread, $earlier_reply) {
             public $wheres = [];
             protected $first;
             protected $earlier;
@@ -129,8 +130,12 @@ class ReplyFromFirstAliasTest extends TestCase
                 $this->earlier = $earlier;
             }
 
-            public function orderBy()
+            public $order = [];
+
+            public function orderBy($column)
             {
+                $this->order[] = $column;
+
                 return $this;
             }
 
@@ -141,14 +146,13 @@ class ReplyFromFirstAliasTest extends TestCase
                 return $this;
             }
 
+            // The first-thread lookup orders by created_at; the earlier-reply lookup by id.
             public function first()
             {
-                return $this->first;
-            }
+                $first_lookup = in_array('created_at', $this->order);
+                $this->order = [];
 
-            public function exists()
-            {
-                return $this->earlier;
+                return $first_lookup ? $this->first : $this->earlier;
             }
         };
 
@@ -168,17 +172,22 @@ class ReplyFromFirstAliasTest extends TestCase
         };
     }
 
-    /** Run build() and return the From address of the message it would send. */
-    protected function sentFrom(Mailbox $mailbox, $from, $first_thread, $has_earlier_reply = false)
+    /** Run build() for $reply and return the From address of the message it would send. */
+    protected function send(Mailbox $mailbox, Thread $reply, $first_thread, $earlier_reply = null)
     {
-        $conversation = $this->conversation($first_thread, $has_earlier_reply);
-        $reply = $this->agentReply($from);
-        $reply->id = 20;
+        $conversation = $this->conversation($first_thread, $earlier_reply);
+        $reply->id = $reply->id ?: 20;
         $reply->has_attachments = false;
         $reply->setRelation('created_by_user', null);
         $reply->setRelation('conversation', $conversation);
 
-        $mail = new ReplyToCustomer($conversation, collect([$reply]), ['Message-ID' => 'id@example.com'], $mailbox, 'Subject');
+        // The save is a database write; the in-memory $thread->from is what the next send reads here.
+        $mail = new class($conversation, collect([$reply]), ['Message-ID' => 'id@example.com'], $mailbox, 'Subject') extends ReplyToCustomer {
+            protected function saveFromAlias($thread, $from_alias)
+            {
+                $thread->from = $from_alias;
+            }
+        };
         $mail->build();
 
         $message = new \Swift_Message('Subject');
@@ -188,6 +197,11 @@ class ReplyFromFirstAliasTest extends TestCase
         }
 
         return array_keys($message->getFrom())[0];
+    }
+
+    protected function sentFrom(Mailbox $mailbox, $from, $first_thread, $earlier_reply = null)
+    {
+        return $this->send($mailbox, $this->agentReply($from), $first_thread, $earlier_reply);
     }
 
     // Fails when the call in build() is put back to trim($thread->from ?? '').
@@ -218,27 +232,28 @@ class ReplyFromFirstAliasTest extends TestCase
     public function testBuildNoFromAfterAnEarlierAgentReplyStaysTheMailboxAddress()
     {
         $this->assertSame(self::HOST, $this->sentFrom(
-            $this->mailbox(), null, $this->firstEmail(['a@example.com']), true
+            $this->mailbox(), null, $this->firstEmail(['a@example.com']), $this->agentReply()
         ));
     }
 
     public function testBuildKeepsAnExplicitAlias()
     {
         $this->assertSame('b@example.com', $this->sentFrom(
-            $this->mailbox(), 'b@example.com', $this->firstEmail(['a@example.com']), true
+            $this->mailbox(), 'b@example.com', $this->firstEmail(['a@example.com']), $this->agentReply()
         ));
     }
 
-    // The two lookups run when the caller passes nothing ($first_thread === false path).
+    // The two lookups run when the caller passes nothing.
     public function testResolveLoadsTheFirstThreadAndTheEarlierReplyCheckItself()
     {
-        $conversation = $this->conversation($this->firstEmail(['a@example.com']), false);
         $reply = $this->agentReply();
         $reply->id = 20;
+
+        $conversation = $this->conversation($this->firstEmail(['a@example.com']), null);
         $mail = new ReplyToCustomer($conversation, collect([$reply]), [], $this->mailbox(), 'Subject');
         $this->assertSame('a@example.com', $mail->resolveFromAlias($reply));
 
-        $conversation = $this->conversation($this->firstEmail(['a@example.com']), true);
+        $conversation = $this->conversation($this->firstEmail(['a@example.com']), $this->agentReply());
         $mail = new ReplyToCustomer($conversation, collect([$reply]), [], $this->mailbox(), 'Subject');
         $this->assertSame('', $mail->resolveFromAlias($reply));
         $this->assertSame([
@@ -246,5 +261,55 @@ class ReplyFromFirstAliasTest extends TestCase
             ['state', Thread::STATE_PUBLISHED],
             ['id', '<', 20],
         ], array_slice($conversation->relation->wheres, 0, 3));
+    }
+
+    // Vesper round 3, Must fix 1. Two replies made without a From (the API) leave from the
+    // same address: the first saves the alias on the reply, the second reads it.
+    public function testTwoRepliesWithoutFromLeaveFromTheSameAlias()
+    {
+        $first = $this->firstEmail(['a@example.com']);
+        $r1 = $this->agentReply(null);
+        $this->assertSame('a@example.com', $this->send($this->mailbox(), $r1, $first));
+        $this->assertSame('a@example.com', $r1->from, 'the alias is saved on the reply');
+
+        $r2 = $this->agentReply(null);
+        $r2->id = 21;
+        $this->assertSame('a@example.com', $this->send($this->mailbox(), $r2, $first, $r1));
+    }
+
+    // Then a reply through the web form after the API one. The form presets the alias saved
+    // on the newest sent reply and posts it; and an API reply after that form reply follows it.
+    public function testWebFormReplyAfterAnApiReplyLeavesFromTheSameAlias()
+    {
+        $first = $this->firstEmail(['a@example.com']);
+        $r1 = $this->agentReply(null);
+        $this->assertSame('a@example.com', $this->send($this->mailbox(), $r1, $first));
+
+        $posted = ConversationsController::fromToStore($r1->from, true, false, self::HOST);
+        $r2 = $this->agentReply($posted);
+        $r2->id = 21;
+        $this->assertSame('a@example.com', $this->send($this->mailbox(), $r2, $first, $r1));
+
+        $r3 = $this->agentReply(null);
+        $r3->id = 22;
+        $this->assertSame('a@example.com', $this->send($this->mailbox(), $r3, $first, $r2));
+    }
+
+    // An API reply with no From after a form reply that picked the mailbox address stays there.
+    public function testReplyAfterAFormPickOfTheMailboxAddressStaysTheMailboxAddress()
+    {
+        $r1 = $this->agentReply(ConversationsController::fromToStore('', true, false, self::HOST));
+        $r2 = $this->agentReply(null);
+        $r2->id = 21;
+        $this->assertSame(self::HOST, $this->send($this->mailbox(), $r2, $this->firstEmail(['a@example.com']), $r1));
+    }
+
+    // Vesper round 2, Must fix 2: the form's save decision. Fails with the mailbox-address branch removed.
+    public function testFormSaveStoresThePick()
+    {
+        $this->assertSame('b@example.com', ConversationsController::fromToStore('b@example.com', true, false, self::HOST));
+        $this->assertSame(self::HOST, ConversationsController::fromToStore('', true, false, self::HOST));
+        $this->assertNull(ConversationsController::fromToStore('', false, false, self::HOST));
+        $this->assertNull(ConversationsController::fromToStore('', true, true, self::HOST));
     }
 }
