@@ -64,6 +64,29 @@ class ReplyToCustomer extends Mailable
     }
 
     /**
+     * The mailbox alias the conversation's first customer email was sent to
+     * (To, then Cc), or '' when there is none. Same match as the reply form
+     * in ConversationsController. The host address itself and addresses that
+     * are no longer in $aliases give ''.
+     */
+    public static function aliasOfFirstEmail($first_thread, array $aliases, $host_email = null)
+    {
+        if (!$first_thread || !$first_thread->isCustomerMessage()) {
+            return '';
+        }
+        $recipients = array_merge($first_thread->getToArray(), $first_thread->getCcArray());
+        foreach ($recipients as $recipient) {
+            foreach ($aliases as $alias => $name) {
+                if ($recipient == $alias && $alias != $host_email) {
+                    return $alias;
+                }
+            }
+        }
+
+        return '';
+    }
+
+    /**
      * Build the message.
      *
      * @return $this
@@ -74,6 +97,11 @@ class ReplyToCustomer extends Mailable
 
         $thread = $this->threads->first();
         $from_alias = trim($thread->from ?? '');
+        if ($from_alias === '') {
+            $first_thread = $this->conversation->threads()
+                ->orderBy('created_at', 'asc')->orderBy('id', 'asc')->first();
+            $from_alias = self::aliasOfFirstEmail($first_thread, $this->mailbox->getAliases(), $this->mailbox->email);
+        }
 
         // Set Message-ID
         // Settings via $this->addCustomHeaders does not work
