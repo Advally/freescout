@@ -1165,13 +1165,9 @@ class ConversationsController extends Controller
                     }
 
                     // From (mailbox alias).
-                    if (!empty($request->from_alias)) {
-                        $thread->from = $request->from_alias;
-                    } elseif (array_key_exists('from_alias', $request->all()) && !$is_create) {
-                        // The From select was shown and the mailbox address was picked
-                        // (its value is empty). Store it, so that it is not mistaken for
-                        // "no choice" and replaced by the alias of the first email.
-                        $thread->from = $conversation->mailbox->email;
+                    $stored_from = self::fromToStore($request->from_alias, array_key_exists('from_alias', $request->all()), $is_create, $conversation->mailbox->email);
+                    if ($stored_from !== null) {
+                        $thread->from = $stored_from;
                     }
 
                     \Eventy::action('thread.before_save_from_request', $thread, $request);
@@ -3480,5 +3476,23 @@ class ConversationsController extends Controller
         } else {
             return 1;
         }
+    }
+
+    /**
+     * The From to store on a reply saved from the form, or null to store none.
+     * An alias is stored as picked. When the From select was shown and the mailbox
+     * address was picked (its value is empty) the mailbox address is stored, so the
+     * pick is not mistaken for "no choice" and replaced by the alias of the first email.
+     */
+    public static function fromToStore($from_alias, $select_shown, $is_create, $mailbox_email)
+    {
+        if (!empty($from_alias)) {
+            return $from_alias;
+        }
+        if ($select_shown && !$is_create) {
+            return $mailbox_email;
+        }
+
+        return null;
     }
 }
