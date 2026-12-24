@@ -343,18 +343,7 @@ class ConversationsController extends Controller
             // Maybe the first email has been sent to some mailbox alias.
             if (!$from_alias && $check_initial_thread) {
                 $initial_thread = $threads->last();
-                if ($initial_thread && $initial_thread->isCustomerMessage()) {
-                    $initial_recipients = $initial_thread->getToArray();
-                    $initial_recipients = array_merge($initial_recipients, $initial_thread->getCcArray());
-                    foreach ($initial_recipients as $initial_recipient) {
-                        foreach ($from_aliases as $from_alias_email => $dummy) {
-                            if ($initial_recipient == $from_alias_email) {
-                                $from_alias = $from_alias_email;
-                                break 2;
-                            }
-                        }
-                    }
-                }
+                $from_alias = $conversation->mailbox->aliasOfFirstEmail($initial_thread);
             }
         }
 
