@@ -1167,6 +1167,11 @@ class ConversationsController extends Controller
                     // From (mailbox alias).
                     if (!empty($request->from_alias)) {
                         $thread->from = $request->from_alias;
+                    } elseif (array_key_exists('from_alias', $request->all()) && !$is_create) {
+                        // The From select was shown and the mailbox address was picked
+                        // (its value is empty). Store it, so that it is not mistaken for
+                        // "no choice" and replaced by the alias of the first email.
+                        $thread->from = $conversation->mailbox->email;
                     }
 
                     \Eventy::action('thread.before_save_from_request', $thread, $request);
