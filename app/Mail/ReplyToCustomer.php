@@ -64,19 +64,27 @@ class ReplyToCustomer extends Mailable
     }
 
     /**
-     * The alias to send From: the thread's own From when set, else the mailbox
-     * alias the first customer email was sent to (same rule as the reply form,
-     * including the "Allow to reply from aliases" setting), else ''.
-     * The mailbox address itself gives '' so the From stays as it is.
+     * The alias to send From: the thread's own From when set (the mailbox address
+     * stays the mailbox address), else the mailbox alias the first customer email
+     * was sent to, but only when the conversation has no earlier sent agent reply
+     * (same rule as the reply form, including "Allow to reply from aliases"), else ''.
      *
      * @param \App\Thread $thread
      * @param \App\Thread|false|null $first_thread Loaded when omitted.
+     * @param bool|null $has_earlier_reply Looked up when omitted.
      */
-    public function resolveFromAlias($thread, $first_thread = false)
+    public function resolveFromAlias($thread, $first_thread = false, $has_earlier_reply = null)
     {
         $from_alias = trim($thread->from ?? '');
         if ($from_alias !== '') {
-            return $from_alias;
+            // An explicit pick of the mailbox address leaves From as it is.
+            return $from_alias == $this->mailbox->email ? '' : $from_alias;
+        }
+        if ($has_earlier_reply === null) {
+            $has_earlier_reply = $this->hasEarlierAgentReply($thread);
+        }
+        if ($has_earlier_reply) {
+            return '';
         }
         if ($first_thread === false) {
             $first_thread = $this->conversation->threads()
@@ -85,6 +93,21 @@ class ReplyToCustomer extends Mailable
         $alias = $this->mailbox->aliasOfFirstEmail($first_thread);
 
         return $alias == $this->mailbox->email ? '' : $alias;
+    }
+
+    /**
+     * Has an agent reply been sent in this conversation before this thread?
+     */
+    protected function hasEarlierAgentReply($thread)
+    {
+        $query = $this->conversation->threads()
+            ->where('type', \App\Thread::TYPE_MESSAGE)
+            ->where('state', \App\Thread::STATE_PUBLISHED);
+        if ($thread->id) {
+            $query->where('id', '<', $thread->id);
+        }
+
+        return $query->exists();
     }
 
     /**
