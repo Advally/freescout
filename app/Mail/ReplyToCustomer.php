@@ -64,26 +64,27 @@ class ReplyToCustomer extends Mailable
     }
 
     /**
-     * The mailbox alias the conversation's first customer email was sent to
-     * (To, then Cc), or '' when there is none. Same match as the reply form
-     * in ConversationsController. The host address itself and addresses that
-     * are no longer in $aliases give ''.
+     * The alias to send From: the thread's own From when set, else the mailbox
+     * alias the first customer email was sent to (same rule as the reply form,
+     * including the "Allow to reply from aliases" setting), else ''.
+     * The mailbox address itself gives '' so the From stays as it is.
+     *
+     * @param \App\Thread $thread
+     * @param \App\Thread|false|null $first_thread Loaded when omitted.
      */
-    public static function aliasOfFirstEmail($first_thread, array $aliases, $host_email = null)
+    public function resolveFromAlias($thread, $first_thread = false)
     {
-        if (!$first_thread || !$first_thread->isCustomerMessage()) {
-            return '';
+        $from_alias = trim($thread->from ?? '');
+        if ($from_alias !== '') {
+            return $from_alias;
         }
-        $recipients = array_merge($first_thread->getToArray(), $first_thread->getCcArray());
-        foreach ($recipients as $recipient) {
-            foreach ($aliases as $alias => $name) {
-                if ($recipient == $alias && $alias != $host_email) {
-                    return $alias;
-                }
-            }
+        if ($first_thread === false) {
+            $first_thread = $this->conversation->threads()
+                ->orderBy('created_at', 'asc')->orderBy('id', 'asc')->first();
         }
+        $alias = $this->mailbox->aliasOfFirstEmail($first_thread);
 
-        return '';
+        return $alias == $this->mailbox->email ? '' : $alias;
     }
 
     /**
@@ -96,12 +97,7 @@ class ReplyToCustomer extends Mailable
         \MailHelper::prepareMailable($this);
 
         $thread = $this->threads->first();
-        $from_alias = trim($thread->from ?? '');
-        if ($from_alias === '') {
-            $first_thread = $this->conversation->threads()
-                ->orderBy('created_at', 'asc')->orderBy('id', 'asc')->first();
-            $from_alias = self::aliasOfFirstEmail($first_thread, $this->mailbox->getAliases(), $this->mailbox->email);
-        }
+        $from_alias = $this->resolveFromAlias($thread);
 
         // Set Message-ID
         // Settings via $this->addCustomHeaders does not work
