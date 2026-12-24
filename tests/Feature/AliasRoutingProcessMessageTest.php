@@ -313,4 +313,39 @@ class AliasRoutingProcessMessageTest extends TestCase
         $this->assertSame(1, $this->threadsIn($this->a), 'A is untouched');
         $this->assertSame(3, $this->threadsIn($this->b), 'B holds the copy, its agent answer and the reply');
     }
+
+    // ---- thread lookup: a message whose In-Reply-To names a thread held by an alias follows that thread ----
+
+    public function testReplyToTheHostAddressFollowsTheThreadHeldByAnAlias()
+    {
+        $this->fetch($this->msg('cust@example.org', [$this->a->email]));
+        $first = $this->firstThread($this->a);
+        $this->assertNotNull($first);
+
+        // The customer answers, but addresses the host mailbox; the thread is in A.
+        $this->fetch($this->msg('cust@example.org', [$this->host->email], [], $first->message_id, null, 'Re: Question'));
+
+        $this->assertSame(2, $this->threadsIn($this->a), 'the reply joined the thread in A');
+        $this->assertSame(0, $this->conversationsIn($this->host), 'no new conversation in the host');
+        $this->assertSame(1, $this->conversationsIn($this->a), 'A still has one conversation');
+    }
+
+    public function testABounceNamingAnAgentReplyHeldByAnAliasLandsInThatAlias()
+    {
+        $this->fetch($this->msg('cust@example.org', [$this->a->email]));
+        $first = $this->firstThread($this->a);
+        $this->fetch($this->msg($this->agent->email, [$this->a->email], [],
+            'notify-'.$first->id.'-'.$this->agent->id.'-0123456789abcdef@example.com', null, 'Re: Question'));
+        $reply = Thread::where('type', Thread::TYPE_MESSAGE)->orderBy('id', 'desc')->first();
+        $this->assertNotNull($reply, 'the agent reply is stored');
+        $this->assertNotEmpty($reply->message_id);
+        $conversations_in_a = $this->conversationsIn($this->a);
+
+        // The bounce arrives at the host address and references the agent reply held by A.
+        $this->fetch($this->msg('mailer-daemon@example.org', [$this->host->email], [], $reply->message_id, null,
+            'Undelivered Mail Returned to Sender', '<'.$reply->message_id.'>'));
+
+        $this->assertSame($conversations_in_a + 1, $this->conversationsIn($this->a), 'the bounce is a new conversation in A');
+        $this->assertSame(0, $this->conversationsIn($this->host), 'nothing in the host');
+    }
 }
