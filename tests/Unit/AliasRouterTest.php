@@ -14,84 +14,108 @@ class AliasRouterTest extends TestCase
 
     protected function setUpRoutes()
     {
-        $host = $this->box('tars@example.com');
-        $onboarding = $this->box('onboarding@example.com');
-        $campaigns = $this->box('campaigns@example.com');
+        $host = $this->box('host@example.com');
+        $first = $this->box('first@example.com');
+        $second = $this->box('second@example.com');
 
-        return [$host, ['onboarding@example.com' => $onboarding, 'campaigns@example.com' => $campaigns], $onboarding, $campaigns];
+        return [$host, ['first@example.com' => $first, 'second@example.com' => $second], $first, $second];
     }
 
     public function testNoAliasRowsReturnsTheMailboxUntouched()
     {
-        $host = $this->box('tars@example.com');
-        $this->assertSame($host, AliasRouter::resolve($host, [], ['onboarding@example.com']));
+        $host = $this->box('host@example.com');
+        $this->assertSame($host, AliasRouter::resolve($host, [], ['first@example.com']));
     }
 
     public function testDeliveredToWinsOverTo()
     {
-        [$host, $aliases, $onboarding, $campaigns] = $this->setUpRoutes();
-        $this->assertSame($onboarding, AliasRouter::resolve($host, $aliases, ['onboarding@example.com', 'campaigns@example.com']));
+        [$host, $aliases, $first, $second] = $this->setUpRoutes();
+        $this->assertSame($first, AliasRouter::resolve($host, $aliases, ['first@example.com', 'second@example.com']));
     }
 
     public function testBccFallsThroughToDeliveredTo()
     {
-        [$host, $aliases, $onboarding] = $this->setUpRoutes();
+        [$host, $aliases, $first] = $this->setUpRoutes();
         // To names someone else; only Delivered-To carries the alias.
-        $this->assertSame($onboarding, AliasRouter::resolve($host, $aliases, ['onboarding@example.com', 'someone@example.org']));
+        $this->assertSame($first, AliasRouter::resolve($host, $aliases, ['first@example.com', 'someone@example.org']));
     }
 
     public function testCcMatchesWhenNoHeaderDoes()
     {
-        [$host, $aliases, , $campaigns] = $this->setUpRoutes();
-        $this->assertSame($campaigns, AliasRouter::resolve($host, $aliases, ['x@example.org', 'Campaigns@Example.com']));
+        [$host, $aliases, , $second] = $this->setUpRoutes();
+        $this->assertSame($second, AliasRouter::resolve($host, $aliases, ['x@example.org', 'Second@Example.com']));
     }
 
     public function testNoMatchGoesToHost()
     {
         [$host, $aliases] = $this->setUpRoutes();
-        $this->assertSame($host, AliasRouter::resolve($host, $aliases, ['tars@example.com', 'x@example.org']));
+        $this->assertSame($host, AliasRouter::resolve($host, $aliases, ['host@example.com', 'x@example.org']));
     }
 
-    public function testExistingThreadKeepsItsMailbox()
+    public function testAThreadInAnAddressedMailboxWins()
     {
-        [$host, $aliases, $onboarding, $campaigns] = $this->setUpRoutes();
-        $this->assertSame($campaigns, AliasRouter::resolve($host, $aliases, ['onboarding@example.com'], $campaigns));
+        [$host, $aliases, $first, $second] = $this->setUpRoutes();
+        // Addressed to both; the referenced thread sits in second.
+        $this->assertSame($second, AliasRouter::resolve($host, $aliases, ['first@example.com', 'second@example.com'], [$second]));
+    }
+
+    public function testAnAddressedAliasBeatsAThreadInAnotherMailbox()
+    {
+        [$host, $aliases, $first, $second] = $this->setUpRoutes();
+        // IT 6286 point 3: addressed only to first, the thread is in second.
+        $this->assertSame($first, AliasRouter::resolve($host, $aliases, ['first@example.com'], [$second]));
+    }
+
+    public function testAnUnaddressedThreadInTheHostGroupIsTheFallback()
+    {
+        [$host, $aliases, , $second] = $this->setUpRoutes();
+        $this->assertSame($second, AliasRouter::resolve($host, $aliases, ['x@example.org'], [$second]));
     }
 
     public function testThreadMailboxOutsideTheHostIsIgnored()
     {
-        [$host, $aliases, $onboarding] = $this->setUpRoutes();
+        [$host, $aliases, $first] = $this->setUpRoutes();
         $moved = $this->box('other@example.com');
-        $this->assertSame($onboarding, AliasRouter::resolve($host, $aliases, ['onboarding@example.com'], $moved));
-        $this->assertSame($host, AliasRouter::resolve($host, $aliases, ['x@example.org'], $moved));
+        $this->assertSame($first, AliasRouter::resolve($host, $aliases, ['first@example.com'], [$moved]));
+        $this->assertSame($host, AliasRouter::resolve($host, $aliases, ['x@example.org'], [$moved]));
     }
 
     public function testThreadMailboxOfTheHostIsKept()
     {
-        [$host, $aliases, $onboarding] = $this->setUpRoutes();
-        $this->assertSame($host, AliasRouter::resolve($host, $aliases, ['onboarding@example.com'], $host));
+        [$host, $aliases, $first] = $this->setUpRoutes();
+        // The message names the host and an alias; the thread is in the host: the host keeps it.
+        $this->assertSame($host, AliasRouter::resolve($host, $aliases, ['host@example.com', 'first@example.com'], [$host]));
     }
 
     public function testOtherAliasesListsTheRestOnce()
     {
-        [$host, $aliases, $onboarding, $campaigns] = $this->setUpRoutes();
-        $candidates = ['onboarding@example.com', 'Campaigns@example.com', 'campaigns@example.com', 'x@example.org'];
-        $this->assertSame([$campaigns], AliasRouter::otherAliases($onboarding, $aliases, $candidates));
-        $this->assertSame([], AliasRouter::otherAliases($onboarding, $aliases, ['onboarding@example.com']));
+        [$host, $aliases, $first, $second] = $this->setUpRoutes();
+        $candidates = ['first@example.com', 'Second@example.com', 'second@example.com', 'x@example.org'];
+        $this->assertSame([$second], AliasRouter::otherAliases($first, $aliases, $candidates));
+        $this->assertSame([], AliasRouter::otherAliases($first, $aliases, ['first@example.com']));
+    }
+
+    public function testOtherAliasesComparesByIdNotByObject()
+    {
+        [$host, $aliases, $first, $second] = $this->setUpRoutes();
+        $first->id = 7;
+        $second->id = 8;
+        $same_row = clone $first; // a second object for the same row
+        $this->assertSame([$second], AliasRouter::otherAliases($same_row, $aliases, ['first@example.com', 'second@example.com']));
     }
 
     public function testTwoAliasesInOneMessageImportOnceIntoTheFirstMatch()
     {
-        [$host, $aliases, $onboarding] = $this->setUpRoutes();
-        $this->assertSame($onboarding, AliasRouter::resolve($host, $aliases, ['onboarding@example.com', 'campaigns@example.com']));
+        [$host, $aliases, $first] = $this->setUpRoutes();
+        $this->assertSame($first, AliasRouter::resolve($host, $aliases, ['first@example.com', 'second@example.com']));
     }
 
     public function testHeaderAddressesFirstOnlyIgnoresLinesBelowTheTopmost()
     {
-        $raw = "Delivered-To: tars@example.com\r\nReceived: by x\r\nDelivered-To: campaigns@example.com\r\n"
-            ."X-Original-To: onboarding@example.com\r\nTo: a@example.org\r\n";
+        $raw = "Delivered-To: host@example.com\r\nReceived: by x\r\nDelivered-To: second@example.com\r\n"
+            ."X-Original-To: first@example.com\r\nTo: a@example.org\r\n";
         $this->assertSame(
-            ['tars@example.com'],
+            ['host@example.com'],
             AliasRouter::headerAddresses($raw, ['Delivered-To'], true)
         );
     }
@@ -104,8 +128,8 @@ class AliasRouterTest extends TestCase
 
     public function testHeaderAddressesHandlesFoldedLines()
     {
-        $raw = "X-Original-To:\r\n onboarding@example.com\r\n";
-        $this->assertSame(['onboarding@example.com'], AliasRouter::headerAddresses($raw, ['X-Original-To']));
+        $raw = "X-Original-To:\r\n first@example.com\r\n";
+        $this->assertSame(['first@example.com'], AliasRouter::headerAddresses($raw, ['X-Original-To']));
     }
 
     public function testHookRunsBeforeTheMessageIdDuplicateCheck()
@@ -120,7 +144,7 @@ class AliasRouterTest extends TestCase
 
     public function testFilterWithNoListenerLeavesTheMailboxAlone()
     {
-        $box = $this->box('tars@example.com');
+        $box = $this->box('host@example.com');
         $this->assertSame($box, \Eventy::filter('fetch_emails.mailbox_for_message_unregistered', $box, null));
     }
 
@@ -129,7 +153,7 @@ class AliasRouterTest extends TestCase
         $ref = new \ReflectionProperty(AliasRouter::class, 'alias_cache');
         $ref->setAccessible(true);
         $ref->setValue(null, []);
-        $box = $this->box('tars@example.com');
+        $box = $this->box('host@example.com');
         $this->assertSame($box, AliasRouter::filter($box, new \stdClass()));
         $this->assertSame([], AliasRouter::takeExtras());
         AliasRouter::flushCache();
@@ -177,7 +201,7 @@ class AliasRouterTest extends TestCase
         $this->countHook($calls);
         $command = $this->command();
         $box = new \App\Mailbox();
-        $box->email = 'onboarding@example.com';
+        $box->email = 'first@example.com';
         $command->processMessage($this->stubMessage(), 'id@example.com', $box, [], true);
         $this->assertSame(0, $calls);
     }
@@ -188,7 +212,7 @@ class AliasRouterTest extends TestCase
         $this->countHook($calls);
         $command = $this->command();
         $box = new \App\Mailbox();
-        $box->email = 'tars@example.com';
+        $box->email = 'host@example.com';
         $command->processMessage($this->stubMessage(), 'id@example.com', $box, [], false);
         $this->assertSame(1, $calls);
     }
@@ -198,9 +222,9 @@ class AliasRouterTest extends TestCase
         \Eventy::addFilter('fetch_emails.mailbox_for_message', function () {
             throw new \RuntimeException('boom');
         }, 4, 2);
-        $command = new \App\Console\Commands\FetchEmails();
+        $command = $this->command();
         $box = new \App\Mailbox();
-        $box->email = 'tars@example.com';
+        $box->email = 'host@example.com';
         [$routed, $extras] = $command->routeMailbox($box, $this->stubMessage(), false);
         $this->assertSame($box, $routed);
         $this->assertSame([], $extras);

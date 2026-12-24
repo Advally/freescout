@@ -77,9 +77,9 @@ class AppServiceProvider extends ServiceProvider
         }
 
         // IT 6286: route mail fetched through a host mailbox to its alias mailbox.
-        \Eventy::addFilter('fetch_emails.mailbox_for_message', function ($mailbox, $message) {
-            return \App\Misc\AliasRouter::filter($mailbox, $message);
-        }, 10, 2);
+        \Eventy::addFilter('fetch_emails.mailbox_for_message', function ($mailbox, $message, $header = null, $recipients = null) {
+            return \App\Misc\AliasRouter::filter($mailbox, $message, $header, $recipients);
+        }, 10, 4);
 
         // Process module registration error - disable module and show error to admin
         \Eventy::addFilter('modules.register_error', function ($exception, $module) {

@@ -11,14 +11,21 @@ use App\Thread;
  * mailbox of the alias it was sent to.
  *
  * An alias mailbox carries meta.alias_host = the host's email address. With no
- * such row for the fetching mailbox, mailboxFor() returns the mailbox it was
+ * such row for the fetching mailbox, filter() returns the mailbox it was
  * given, untouched (flag absent = today's behaviour).
  *
- * Order, first match wins:
- *   a. an existing thread (In-Reply-To / References): keep that conversation's mailbox;
- *   b. the topmost Delivered-To, then To, Cc: the first address equal to an alias row of this host;
- *   c. no match: the host's own mailbox.
- * Any other alias row named by the message is returned by takeExtras() for the extra-copy import.
+ * Addresses the message names, in priority order: the topmost Delivered-To (the line our own
+ * mail server added; the host's own address there does not count), then To, then Cc.
+ * X-Original-To is not read. Mailbox chosen, first match wins:
+ *   a. a mailbox the message is addressed to (an alias row, or the host named in To or Cc) that
+ *      already holds a thread the message references (In-Reply-To, References, and the
+ *      per-mailbox generated ids FetchEmails checks);
+ *   b. the first alias row the message is addressed to;
+ *   c. the mailbox of a referenced thread, when it is the host or one of its alias rows;
+ *   d. the host's own mailbox.
+ * Every other alias row the message names is returned by takeExtras(): FetchEmails queues one
+ * extra copy for each, compared by mailbox id, for CUSTOMER messages only. A support agent's
+ * reply never gets copies, so nobody is emailed twice.
  */
 class AliasRouter
 {
@@ -43,8 +50,11 @@ class AliasRouter
 
     /**
      * Eventy filter 'fetch_emails.mailbox_for_message'.
+     *
+     * @param callable|string|null $header     raw header text, or a closure returning it
+     * @param callable|array|null  $recipients To and Cc addresses, or a closure returning them
      */
-    public static function filter($mailbox, $message)
+    public static function filter($mailbox, $message, $header = null, $recipients = null)
     {
         self::$extras = [];
         $aliases = self::aliasesForHost($mailbox);
@@ -52,55 +62,34 @@ class AliasRouter
             return $mailbox;
         }
 
-        $header = '';
-        try {
-            $raw = $message->getHeader();
-            $header = is_string($raw) ? $raw : (string)($raw->raw ?? '');
-        } catch (\Throwable $e) {
-            $header = '';
-        }
+        $header = is_callable($header) ? $header() : (string)$header;
+        $recipients = is_callable($recipients) ? $recipients() : (array)$recipients;
 
-        $candidates = self::headerAddresses($header, ['Delivered-To'], true);
-        foreach (['getTo', 'getCc'] as $getter) {
-            try {
-                $attr = $message->$getter();
-                $list = ($attr && is_object($attr) && method_exists($attr, 'get')) ? $attr->get() : (array)$attr;
-                foreach ($list as $item) {
-                    if (!empty($item->mail)) {
-                        $candidates[] = Email::sanitizeEmail($item->mail);
-                    }
-                }
-            } catch (\Throwable $e) {
+        $host_email = strtolower(trim((string)Email::sanitizeEmail($mailbox->email)));
+        $delivered = array_values(array_filter(
+            self::headerAddresses($header, ['Delivered-To'], true),
+            function ($address) use ($host_email) {
+                return strtolower($address) !== $host_email;
             }
-        }
+        ));
+        $candidates = array_merge($delivered, $recipients);
 
-        $thread_mailbox = null;
-        $ids = self::referencedIds($message);
-        if ($ids) {
-            $thread = Thread::whereIn('message_id', $ids)->first();
-            if ($thread && $thread->conversation) {
-                $thread_mailbox = Mailbox::find($thread->conversation->mailbox_id);
-            }
-        }
-
-        $chosen = self::resolve($mailbox, $aliases, $candidates, $thread_mailbox);
-        if (!$thread_mailbox) {
-            self::$extras = self::otherAliases($chosen, $aliases, $candidates);
-        }
+        $chosen = self::resolve($mailbox, $aliases, $candidates, self::threadMailboxes($message, $mailbox, $aliases));
+        self::$extras = self::otherAliases($chosen, $aliases, $candidates);
 
         return $chosen;
     }
 
     /**
-     * Alias rows named by the candidates other than the chosen mailbox, each once.
+     * Alias rows named by the candidates other than the chosen mailbox, each once. Compared by id.
      */
     public static function otherAliases($chosen, array $aliases, array $candidates)
     {
         $out = [];
         foreach ($candidates as $address) {
             $address = strtolower(trim((string)$address));
-            if ($address !== '' && isset($aliases[$address]) && $aliases[$address] !== $chosen) {
-                $out[$address] = $aliases[$address];
+            if ($address !== '' && isset($aliases[$address]) && self::key($aliases[$address]) !== self::key($chosen)) {
+                $out[self::key($aliases[$address])] = $aliases[$address];
             }
         }
 
@@ -110,27 +99,91 @@ class AliasRouter
     /**
      * Pure routing decision.
      *
-     * @param Mailbox      $host           the mailbox being fetched
-     * @param array        $aliases        lowercase alias email => Mailbox
-     * @param array        $candidates     addresses in priority order (Delivered-To, X-Original-To, To, Cc)
-     * @param Mailbox|null $thread_mailbox mailbox of an existing thread this message replies to
+     * @param Mailbox      $host            the mailbox being fetched
+     * @param array        $aliases         lowercase alias email => Mailbox
+     * @param array        $candidates      addresses in priority order (Delivered-To, To, Cc)
+     * @param array|Mailbox|null $thread_mailboxes mailboxes of existing threads this message references
      */
-    public static function resolve($host, array $aliases, array $candidates, $thread_mailbox = null)
+    public static function resolve($host, array $aliases, array $candidates, $thread_mailboxes = null)
     {
         if (!$aliases) {
             return $host;
         }
-        if ($thread_mailbox && self::belongsToHost($host, $aliases, $thread_mailbox)) {
-            return $thread_mailbox;
-        }
-        foreach ($candidates as $address) {
-            $address = strtolower(trim((string)$address));
-            if ($address !== '' && isset($aliases[$address])) {
-                return $aliases[$address];
+        $threads = [];
+        foreach (is_array($thread_mailboxes) ? $thread_mailboxes : array_filter([$thread_mailboxes]) as $thread_mailbox) {
+            if (self::belongsToHost($host, $aliases, $thread_mailbox)) {
+                $threads[self::key($thread_mailbox)] = $thread_mailbox;
             }
         }
 
+        // The mailboxes the message is addressed to, in order.
+        $addressed = [];
+        $first_alias = null;
+        $host_email = strtolower(trim((string)$host->email));
+        foreach ($candidates as $address) {
+            $address = strtolower(trim((string)$address));
+            if ($address === '') {
+                continue;
+            }
+            if (isset($aliases[$address])) {
+                $addressed[self::key($aliases[$address])] = $aliases[$address];
+                $first_alias = $first_alias ?: $aliases[$address];
+            } elseif ($address === $host_email) {
+                $addressed[self::key($host)] = $host;
+            }
+        }
+
+        // a. a referenced thread sits in a mailbox the message is addressed to.
+        foreach ($addressed as $key => $box) {
+            if (isset($threads[$key])) {
+                return $threads[$key];
+            }
+        }
+        // b. the first alias row it names.
+        if ($first_alias) {
+            return $first_alias;
+        }
+        // c. a referenced thread in the host or one of its alias rows.
+        if ($threads) {
+            return reset($threads);
+        }
+
         return $host;
+    }
+
+    /**
+     * Mailboxes of the threads the message replies to, in reference order: the referenced ids,
+     * then the per-mailbox generated ids FetchEmails also checks for the host and each alias row.
+     */
+    protected static function threadMailboxes($message, $host, array $aliases)
+    {
+        $ids = self::referencedIds($message);
+        if (!$ids) {
+            return [];
+        }
+        $boxes = [$host];
+        foreach ($aliases as $row) {
+            $boxes[] = $row;
+        }
+        $all = $ids;
+        foreach ($ids as $id) {
+            foreach ($boxes as $box) {
+                $all[] = \MailHelper::generateMessageId($id, $box->id.$id);
+            }
+        }
+        $threads = Thread::whereIn('message_id', array_values(array_unique($all)))->get()->keyBy('message_id');
+        $out = [];
+        foreach (array_values(array_unique($all)) as $id) {
+            $thread = $threads->get($id);
+            if ($thread && $thread->conversation) {
+                $mailbox = Mailbox::find($thread->conversation->mailbox_id);
+                if ($mailbox) {
+                    $out[self::key($mailbox)] = $mailbox;
+                }
+            }
+        }
+
+        return array_values($out);
     }
 
     /**
@@ -143,12 +196,18 @@ class AliasRouter
             return true;
         }
         foreach ($aliases as $address => $row) {
-            if ($row === $mailbox || strtolower($address) === $email) {
+            if (self::key($row) === self::key($mailbox) || strtolower($address) === $email) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /** Identity of a mailbox: its id, never the object. */
+    protected static function key($mailbox)
+    {
+        return isset($mailbox->id) ? 'id'.$mailbox->id : 'o'.spl_object_id($mailbox);
     }
 
     /**
@@ -209,13 +268,15 @@ class AliasRouter
     protected static function aliasesForHost($host)
     {
         if (self::$alias_cache === null) {
-            self::$alias_cache = [];
+            $cache = [];
             foreach (Mailbox::all() as $row) {
                 $alias_host = is_array($row->meta) ? ($row->meta['alias_host'] ?? null) : null;
                 if ($alias_host) {
-                    self::$alias_cache[strtolower($alias_host)][strtolower(Email::sanitizeEmail($row->email))] = $row;
+                    $cache[strtolower($alias_host)][strtolower(Email::sanitizeEmail($row->email))] = $row;
                 }
             }
+            // Assigned last: a failed query leaves the cache empty so the next message tries again.
+            self::$alias_cache = $cache;
         }
 
         return self::$alias_cache[strtolower(Email::sanitizeEmail($host->email))] ?? [];

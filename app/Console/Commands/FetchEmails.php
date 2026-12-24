@@ -347,18 +347,50 @@ class FetchEmails extends Command
     }
 
     // IT 6286: returns [mailbox, other alias mailboxes to import a copy into].
+    // The header text and the To/Cc addresses reach the router as closures, so a host with
+    // no alias rows costs nothing and parses nothing.
     public function routeMailbox($mailbox, $message, $extra)
     {
         if ($extra) {
             return [$mailbox, []];
         }
         try {
-            $routed = \Eventy::filter('fetch_emails.mailbox_for_message', $mailbox, $message);
+            $routed = \Eventy::filter('fetch_emails.mailbox_for_message', $mailbox, $message,
+                function () use ($message) {
+                    return $this->headerToStr($message->getHeader());
+                },
+                function () use ($message) {
+                    return array_merge(
+                        $this->formatEmailList($message->getTo()),
+                        $this->formatEmailList($message->getCc())
+                    );
+                }
+            );
 
             return [$routed, \App\Misc\AliasRouter::takeExtras()];
         } catch (\Throwable $e) {
+            $this->logError('Alias routing skipped, mailbox unchanged: '.$e->getMessage());
+
             return [$mailbox, []];
         }
+    }
+
+    // IT 6286: queue a copy of a customer message for another mailbox, once per mailbox id.
+    protected function queueExtraImport($target, $message, $message_id, $routed_mailbox = null)
+    {
+        if ($routed_mailbox && $target->id == $routed_mailbox->id) {
+            return;
+        }
+        foreach ($this->extra_import as $queued) {
+            if ($queued['mailbox']->id == $target->id && $queued['message_id'] == $message_id) {
+                return;
+            }
+        }
+        $this->extra_import[] = [
+            'mailbox'    => $target,
+            'message'    => $message,
+            'message_id' => $message_id,
+        ];
     }
 
     public function processMessage($message, $message_id, $mailbox, $mailboxes, $extra = false)
@@ -431,17 +463,6 @@ class FetchEmails extends Command
 
             if (!$extra) {
                 $duplicate_message_id = Thread::where('message_id', $message_id)->first();
-            }
-
-            // Other alias mailboxes named by a new message get their own copy.
-            if (!$extra && !$duplicate_message_id) {
-                foreach ($alias_extras as $alias_mailbox) {
-                    $this->extra_import[] = [
-                        'mailbox'    => $alias_mailbox,
-                        'message'    => $message,
-                        'message_id' => $message_id,
-                    ];
-                }
             }
 
             // Mailbox has been mentioned in Bcc or email originates from within FreeScout.
@@ -920,6 +941,14 @@ class FetchEmails extends Command
                     $this->attrToArray($message->getBcc())
                 )));
                 
+                // IT 6286: other alias mailboxes named by this customer message get their own copy.
+                // Never for a support agent's reply: it would email the customer again.
+                if (!$extra) {
+                    foreach ($alias_extras as $alias_mailbox) {
+                        $this->queueExtraImport($alias_mailbox, $message, $message_id, $mailbox);
+                    }
+                }
+
                 if (count($mailboxes) && count($recipient_emails) > 1) {
                     foreach ($mailboxes as $check_mailbox) {
                         if ($check_mailbox->id == $mailbox->id) {
@@ -931,11 +960,7 @@ class FetchEmails extends Command
                         foreach ($recipient_emails as $recipient_email) {
                             // No need to check mailbox aliases.
                             if (\App\Email::sanitizeEmail($check_mailbox->email) == $recipient_email) {
-                                $this->extra_import[] = [
-                                    'mailbox'    => $check_mailbox,
-                                    'message'    => $message,
-                                    'message_id' => $message_id,
-                                ];
+                                $this->queueExtraImport($check_mailbox, $message, $message_id);
                                 break;
                             }
                         }
