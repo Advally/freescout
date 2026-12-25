@@ -341,4 +341,75 @@ class ReplyFromFirstAliasTest extends TestCase
             $this->assertSame('', $mail->resolveFromAlias($r2, $first, $this->agentReply($stale)));
         }
     }
+
+    // IT 6286, advally-prod port: the web form's own path. A POST like the reply form's is read the way
+    // ConversationsController (send_reply, the "From (mailbox alias)" block) reads it, the result is stored
+    // on the thread as the form stores it, and the thread goes through ReplyToCustomer::build().
+    // The controller action itself needs a database, which this box does not have.
+    protected function formSave($posted, $is_create = false)
+    {
+        $request = \Illuminate\Http\Request::create('/conversation/ajax', 'POST', $posted);
+        $thread = $this->agentReply(null);
+        $stored = ConversationsController::fromToStore(
+            $request->from_alias,
+            array_key_exists('from_alias', $request->all()),
+            $is_create,
+            self::HOST
+        );
+        if ($stored !== null) {
+            $thread->from = $stored;
+        }
+
+        return $thread;
+    }
+
+    public function testWebFormControllerStillCallsFromToStoreWithTheRequest()
+    {
+        $source = file_get_contents(__DIR__.'/../../app/Http/Controllers/ConversationsController.php');
+        $this->assertStringContainsString(
+            "self::fromToStore(\$request->from_alias, array_key_exists('from_alias', \$request->all()), \$is_create, \$conversation->mailbox->email)",
+            $source
+        );
+    }
+
+    public function testWebFormAliasPickedGoesOutFromThatAlias()
+    {
+        $reply = $this->formSave(['action' => 'send_reply', 'from_alias' => 'b@example.com']);
+        $this->assertSame('b@example.com', $reply->from);
+        $first = $this->firstEmail(['a@example.com']);
+        $this->assertSame('b@example.com', $this->send($this->mailbox(), $reply, $first));
+        $this->assertSame('b@example.com', $reply->from);
+    }
+
+    public function testWebFormMailboxAddressPickedGoesOutFromTheMailboxAddress()
+    {
+        $reply = $this->formSave(['action' => 'send_reply', 'from_alias' => '']);
+        $this->assertSame(self::HOST, $reply->from);
+        $first = $this->firstEmail(['a@example.com']);
+        $this->assertSame(self::HOST, $this->send($this->mailbox(), $reply, $first));
+    }
+
+    public function testWebFormWithoutASelectFallsBackToTheFirstEmailAlias()
+    {
+        $reply = $this->formSave(['action' => 'send_reply']);
+        $this->assertNull($reply->from);
+        $first = $this->firstEmail(['a@example.com']);
+        $this->assertSame('a@example.com', $this->send($this->mailbox(), $reply, $first));
+        $this->assertSame('a@example.com', $reply->from, 'saved at the first send');
+    }
+
+    public function testWebFormNonAliasNeverGoesOutAndNothingIsSavedByTheSend()
+    {
+        // The form stores what was posted (as on master); the send ignores an address that is not an alias.
+        $reply = $this->formSave(['action' => 'send_reply', 'from_alias' => 'stranger@example.com']);
+        $first = $this->firstEmail(['a@example.com']);
+        $this->assertSame(self::HOST, $this->send($this->mailbox(), $reply, $first));
+        $this->assertSame('stranger@example.com', $reply->from, 'send saved nothing over the form value');
+
+        // No From posted and the first email went to a non-alias: the send saves nothing.
+        $reply2 = $this->formSave(['action' => 'send_reply']);
+        $first2 = $this->firstEmail(['stranger@example.com']);
+        $this->assertSame(self::HOST, $this->send($this->mailbox(), $reply2, $first2));
+        $this->assertNull($reply2->from);
+    }
 }
