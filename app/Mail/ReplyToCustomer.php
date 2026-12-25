@@ -66,7 +66,8 @@ class ReplyToCustomer extends Mailable
     /**
      * The alias to send From, one rule for every reply:
      * 1. the thread's own From when set (the mailbox address stays the mailbox address);
-     * 2. else the From of the newest earlier sent agent reply (a reply made without a From
+     * 2. else the From of the newest earlier sent agent reply, when it is still one of the
+     *    mailbox's own aliases (same list and setting as rule 3; else no From) (a reply made without a From
      *    leaves from the address the conversation already used);
      * 3. else, when there is no earlier sent agent reply, the mailbox alias the first
      *    customer email was sent to (respects "Allow to reply from aliases").
@@ -85,7 +86,8 @@ class ReplyToCustomer extends Mailable
                 $earlier_reply = $this->earlierAgentReply($thread);
             }
             if ($earlier_reply) {
-                $from_alias = trim($earlier_reply->from ?? '');
+                // Only an alias the mailbox still lets replies leave from; anything else is no From.
+                $from_alias = $this->mailbox->ownAlias($earlier_reply->from);
             } else {
                 if ($first_thread === false) {
                     $first_thread = $this->conversation->threads()
