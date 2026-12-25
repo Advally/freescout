@@ -64,6 +64,71 @@ class ReplyToCustomer extends Mailable
     }
 
     /**
+     * The alias to send From, one rule for every reply:
+     * 1. the thread's own From when set (the mailbox address stays the mailbox address);
+     * 2. else the From of the newest earlier sent agent reply, when it is still one of the
+     *    mailbox's own aliases (same list and setting as rule 3; else no From) (a reply made without a From
+     *    leaves from the address the conversation already used);
+     * 3. else, when there is no earlier sent agent reply, the mailbox alias the first
+     *    customer email was sent to (respects "Allow to reply from aliases").
+     * build() saves a non-empty result on the thread, so rule 2 finds it next time.
+     *
+     * @param \App\Thread $thread
+     * @param \App\Thread|false|null $first_thread Loaded when omitted.
+     * @param \App\Thread|false|null $earlier_reply Newest earlier sent agent reply:
+     *        null for none, loaded when omitted (false).
+     */
+    public function resolveFromAlias($thread, $first_thread = false, $earlier_reply = false)
+    {
+        $from_alias = trim($thread->from ?? '');
+        if ($from_alias === '') {
+            if ($earlier_reply === false) {
+                $earlier_reply = $this->earlierAgentReply($thread);
+            }
+            if ($earlier_reply) {
+                // Only an alias the mailbox still lets replies leave from; anything else is no From.
+                $from_alias = $this->mailbox->ownAlias($earlier_reply->from);
+            } else {
+                if ($first_thread === false) {
+                    $first_thread = $this->conversation->threads()
+                        ->orderBy('created_at', 'asc')->orderBy('id', 'asc')->first();
+                }
+                $from_alias = $this->mailbox->aliasOfFirstEmail($first_thread);
+            }
+        }
+
+        // The mailbox address itself leaves From as it is.
+        return $from_alias == $this->mailbox->email ? '' : $from_alias;
+    }
+
+    /**
+     * The newest sent agent reply before this thread, or null.
+     */
+    protected function earlierAgentReply($thread)
+    {
+        $query = $this->conversation->threads()
+            ->where('type', \App\Thread::TYPE_MESSAGE)
+            ->where('state', \App\Thread::STATE_PUBLISHED);
+        if ($thread->id) {
+            $query->where('id', '<', $thread->id);
+        }
+
+        return $query->orderBy('id', 'desc')->first();
+    }
+
+    /**
+     * Save the alias this reply goes out from on the reply itself (without touching
+     * updated_at), so that every later send reads it instead of choosing again.
+     */
+    protected function saveFromAlias($thread, $from_alias)
+    {
+        $thread->from = $from_alias;
+        if ($thread->id) {
+            \DB::table('threads')->where('id', $thread->id)->update(['from' => $from_alias]);
+        }
+    }
+
+    /**
      * Build the message.
      *
      * @return $this
@@ -73,7 +138,10 @@ class ReplyToCustomer extends Mailable
         \MailHelper::prepareMailable($this);
 
         $thread = $this->threads->first();
-        $from_alias = trim($thread->from ?? '');
+        $from_alias = $this->resolveFromAlias($thread);
+        if ($from_alias !== '' && trim($thread->from ?? '') === '') {
+            $this->saveFromAlias($thread, $from_alias);
+        }
 
         // Set Message-ID
         // Settings via $this->addCustomHeaders does not work

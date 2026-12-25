@@ -752,6 +752,51 @@ class Mailbox extends Model
     }
 
     /**
+     * The mailbox address the conversation's first customer email was sent to
+     * (To, then Cc; first listed wins), or '' when there is none. Follows the
+     * "Allow to reply from aliases" setting the same way the reply form does:
+     * with it off, or with only the mailbox address in the list, the answer is ''.
+     * May return the mailbox address itself; callers that rewrite From skip that.
+     *
+     * @param \App\Thread|null $first_thread
+     */
+    public function aliasOfFirstEmail($first_thread)
+    {
+        $from_aliases = $this->getAliases(true, true);
+        if (count($from_aliases) <= 1) {
+            return '';
+        }
+        if (!$first_thread || !$first_thread->isCustomerMessage()) {
+            return '';
+        }
+        $recipients = array_merge($first_thread->getToArray(), $first_thread->getCcArray());
+        foreach ($recipients as $recipient) {
+            foreach ($from_aliases as $from_alias_email => $dummy) {
+                if ($recipient == $from_alias_email) {
+                    return $from_alias_email;
+                }
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * The address when it is one of this mailbox's own aliases a reply may leave from
+     * (same list and "Allow to reply from aliases" setting as aliasOfFirstEmail()), else ''.
+     */
+    public function ownAlias($address)
+    {
+        $from_aliases = $this->getAliases(true, true);
+        if (count($from_aliases) <= 1) {
+            return '';
+        }
+        $address = trim($address ?? '');
+
+        return array_key_exists($address, $from_aliases) ? $address : '';
+    }
+
+    /**
      * Get mailbox aliases as an associative array.
      */
     public function getAliases($include_mailbox_email = true, $check_aliases_reply = false)
