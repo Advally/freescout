@@ -312,4 +312,33 @@ class ReplyFromFirstAliasTest extends TestCase
         $this->assertNull(ConversationsController::fromToStore('', false, false, self::HOST));
         $this->assertNull(ConversationsController::fromToStore('', true, true, self::HOST));
     }
+
+    // Vesper round 4, Must fix 1 (a): "Allow to reply from aliases" switched off after an aliased R1.
+    public function testEarlierReplyAliasIgnoredWhenAliasesReplyIsOffAndNothingSaved()
+    {
+        $first = $this->firstEmail(['a@example.com']);
+        $r1 = $this->agentReply(null);
+        $this->assertSame('a@example.com', $this->send($this->mailbox(), $r1, $first));
+        $this->assertSame('a@example.com', $r1->from);
+
+        $r2 = $this->agentReply(null);
+        $r2->id = 21;
+        $this->assertSame(self::HOST, $this->send($this->mailbox('a@example.com,b@example.com', 0), $r2, $first, $r1));
+        $this->assertNull($r2->from, 'nothing is saved');
+    }
+
+    // Vesper round 4, Must fix 1 (b): an earlier From that is not an alias (an agent's own address
+    // from a notification reply, a removed alias, another mailbox's address).
+    public function testEarlierReplyFromNotAnAliasGivesTheMailboxAddressAndSavesNothing()
+    {
+        $first = $this->firstEmail(['a@example.com']);
+        foreach (['agent@example.net', 'c@example.com'] as $stale) {
+            $r2 = $this->agentReply(null);
+            $r2->id = 21;
+            $this->assertSame(self::HOST, $this->send($this->mailbox(), $r2, $first, $this->agentReply($stale)));
+            $this->assertNull($r2->from, "nothing is saved for $stale");
+            $mail = new ReplyToCustomer($this->conversation($first, null), collect([$r2]), [], $this->mailbox(), 'Subject');
+            $this->assertSame('', $mail->resolveFromAlias($r2, $first, $this->agentReply($stale)));
+        }
+    }
 }

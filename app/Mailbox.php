@@ -782,6 +782,21 @@ class Mailbox extends Model
     }
 
     /**
+     * The address when it is one of this mailbox's own aliases a reply may leave from
+     * (same list and "Allow to reply from aliases" setting as aliasOfFirstEmail()), else ''.
+     */
+    public function ownAlias($address)
+    {
+        $from_aliases = $this->getAliases(true, true);
+        if (count($from_aliases) <= 1) {
+            return '';
+        }
+        $address = trim($address ?? '');
+
+        return array_key_exists($address, $from_aliases) ? $address : '';
+    }
+
+    /**
      * Get mailbox aliases as an associative array.
      */
     public function getAliases($include_mailbox_email = true, $check_aliases_reply = false)
